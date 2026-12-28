@@ -16,23 +16,29 @@ def tilelang_group_reduce_vector(
     accum_dtype,
     qkva_dtype,
     block_size: int = 16,
+    by_head: bool = False,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
 
+    if by_head and Hg % block_size:
+        raise ValueError("Head tiling requires a whole number of tiles")
     group_size = H // Hg
 
     buffer_shape = (batch_size, num_tokens, H, DK)
     dqk_shape = (batch_size, num_tokens, Hg, DK)
+
+    # With a full tile of heads, one CTA can read consecutive groups of a
+    # single token instead of striding over the entire head dimension.
+    grid_t = num_tokens if by_head else tilelang.cdiv(num_tokens, block_size)
+    grid_h = Hg // block_size if by_head else Hg
 
     @T.prim_func
     def tilelang_group_reduce_vector_kernel(
         buffer: T.Tensor(buffer_shape, dtype=qkva_dtype),
         result: T.Tensor(dqk_shape, dtype=qkva_dtype),
     ):
-        with T.Kernel(
-            tilelang.cdiv(num_tokens, block_size), Hg, batch_size, threads=128
-        ) as (bt, bhg, bb):
+        with T.Kernel(grid_t, grid_h, batch_size, threads=128) as (bt, bhg, bb):
             result_fragment = T.alloc_fragment((block_size, DK), dtype=accum_dtype)
 
             T.clear(result_fragment)
@@ -42,16 +48,20 @@ def tilelang_group_reduce_vector(
                 # fp16 256-bit T.copy) while preserving 256-bit global loads/stores
                 # and avoiding any shared-memory staging.
                 for j, k in T.Parallel(block_size, DK):
-                    if bt * block_size + j < num_tokens:
+                    token = bt if by_head else bt * block_size + j
+                    head = bhg * block_size + j if by_head else bhg
+                    if by_head or token < num_tokens:
                         result_fragment[j, k] += buffer[
                             bb,
-                            bt * block_size + j,
-                            bhg * group_size + i,
+                            token,
+                            head * group_size + i,
                             k,
                         ]
             for j, k in T.Parallel(block_size, DK):
-                if bt * block_size + j < num_tokens:
-                    result[bb, bt * block_size + j, bhg, k] = result_fragment[j, k]
+                token = bt if by_head else bt * block_size + j
+                head = bhg * block_size + j if by_head else bhg
+                if by_head or token < num_tokens:
+                    result[bb, token, head, k] = result_fragment[j, k]
 
     return tilelang_group_reduce_vector_kernel
 
@@ -59,6 +69,8 @@ def tilelang_group_reduce_vector(
 def group_reduce_vector(
     buffer: torch.Tensor,
     Hg: int,
+    *,
+    by_head: bool = False,
 ):
     batch_size, num_tokens, H, K = buffer.shape
 
@@ -72,6 +84,7 @@ def group_reduce_vector(
         K,
         qkva_dtype=buffer.dtype,
         accum_dtype="float32",
+        by_head=by_head,
     )
     tilelang_group_reduce_vector_kernel(buffer, result)
 

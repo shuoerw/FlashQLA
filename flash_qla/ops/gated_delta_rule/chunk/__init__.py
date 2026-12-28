@@ -7,6 +7,7 @@ from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compu
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
 compute_version = _compute_version()
+_IS_M890P = is_ppu() and compute_version == "8.9"
 
 # `aggregate_card_state` is only needed by combined inter+intra CP. SM90/SM100/SM103
 # use a dedicated forward h/M aggregation kernel
@@ -15,7 +16,7 @@ compute_version = _compute_version()
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-if is_ppu() and compute_version == "8.9":
+if _IS_M890P:
     # For ZW-M890 series
     from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
@@ -48,6 +49,22 @@ from .cp import (
 )
 
 from flash_qla.utils import input_guard
+
+
+def _reduce_qk_grad(grad, num_heads):
+    by_head = (
+        _IS_M890P
+        and grad.dtype == torch.bfloat16
+        and num_heads == 16
+        and grad.shape[-2] in (32, 48)
+    )
+    return group_reduce_vector(grad, num_heads, by_head=by_head)
+
+
+def _qk_l2norm_bwd(y, rstd, dy):
+    # Write the final BF16 gradient directly after the FP32 normalization.
+    dtype = torch.bfloat16 if _IS_M890P and y.dtype == torch.bfloat16 else None
+    return l2norm_bwd(y, rstd, dy, output_dtype=dtype)
 
 
 def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
@@ -208,8 +225,8 @@ def chunk_gated_delta_rule_bwd(
 
     Hg, H = k.shape[-2], v.shape[-2]
     if Hg < H:
-        dq = group_reduce_vector(dq, Hg)
-        dk = group_reduce_vector(dk, Hg)
+        dq = _reduce_qk_grad(dq, Hg)
+        dk = _reduce_qk_grad(dk, Hg)
     assert dg.dtype == torch.float32, "dg should be fp32"
     dg = chunk_local_cumsum(
         dg,
@@ -308,8 +325,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         )
 
         if ctx.use_qk_l2norm_in_kernel:
-            dq = l2norm_bwd(q, q_rstd, dq)
-            dk = l2norm_bwd(k, k_rstd, dk)
+            dq = _qk_l2norm_bwd(q, q_rstd, dq)
+            dk = _qk_l2norm_bwd(k, k_rstd, dk)
 
         return (
             dq.to(q),

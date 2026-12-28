@@ -42,12 +42,14 @@ def l2norm_bwd_compiled(
     rstd: torch.Tensor,
     eps: float = 1e-6,
     dim: int = -1,
+    *,
+    output_dtype: torch.dtype | None = None,
 ):
     y_f32 = y.to(torch.float32)
     dy_f32 = dy.to(torch.float32)
     dot = (dy_f32 * y_f32).sum(dim=-1, keepdim=True)
     dx = (dy_f32 - dot * y_f32) * rstd
-    return dx
+    return dx if output_dtype is None else dx.to(output_dtype)
 
 
 def l2norm_bwd(
@@ -56,6 +58,8 @@ def l2norm_bwd(
     dy: torch.Tensor,
     eps: float = 1e-6,
     dim: int = -1,
+    *,
+    output_dtype: torch.dtype | None = None,
 ):
     assert dim == -1 or dim == len(dy.shape) - 1
     assert y.stride(-1) == 1
@@ -67,7 +71,7 @@ def l2norm_bwd(
     torch._dynamo.mark_dynamic(y, 0)
     torch._dynamo.mark_dynamic(dy, 0)
     torch._dynamo.mark_dynamic(rstd, 0)
-    dx = l2norm_bwd_compiled(dy, y, rstd, eps, dim)
+    dx = l2norm_bwd_compiled(dy, y, rstd, eps, dim, output_dtype=output_dtype)
     dx = dx.view(raw_shape)
     return dx
 
