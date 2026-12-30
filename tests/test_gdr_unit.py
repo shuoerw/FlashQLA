@@ -38,6 +38,18 @@ CONFIGS = [
     pytest.param(1, 128, 4, 4, True, [0, 47, 128], True, False, id="vl-subchunk"),
     pytest.param(1, 4096, 4, 4, True, [0, 517, 883, 1010, 3767, 4096], True, False, id="vl-disparate"),
     pytest.param(1, 4096, 16, 32, True, [0, 410, 841, 1135, 2126, 2512, 4096], True, False, id="vl-gqa"),
+    pytest.param(
+        1,
+        4096,
+        16,
+        32,
+        True,
+        [0, 63, 190, 445, 1020, 1787, 4088],
+        True,
+        False,
+        id="vl-scan-order",
+        marks=pytest.mark.m890p,
+    ),
     pytest.param(1, 256, 4, 4, True, [0, 73, 115, 209], True, False, id="vl-padded"),
     pytest.param(1, 128, 4, 4, True, [0, 64, 64, 128], True, False, id="vl-empty-doc"),
     # T=1000 leaves a 40-row tail tile across block_DV 64/64/128
@@ -481,6 +493,25 @@ def test_bwd_deterministic(
         assert_relative(db_i, db_ref, f"db iter {i}")
         if dht_ref is not None:
             assert_relative(dh0_i, dh0_ref, f"dh0 iter {i}")
+
+
+@pytest.mark.gpu
+@pytest.mark.m890p
+def test_packed_scan_order():
+    from flash_qla.ops.gated_delta_rule.chunk.ppu.utils import (
+        _reorder_scans,
+        scan_offsets,
+    )
+
+    counts = (1, 2, 4, 9, 12, 36)
+    offsets = torch.tensor([0, 1, 3, 7, 16, 28, 64], dtype=torch.int32, device=DEVICE)
+    scans, reordered = scan_offsets(offsets, counts, 32)
+    assert reordered
+    assert scans.tolist() == [0, 1, 3, 7, 16, 28, 64, 5, 4, 3, 2, 1, 0]
+    assert not _reorder_scans((1, 2, 5, 512), 32, 39)  # small relative gain
+    assert not _reorder_scans((1, 2, 3, 4), 32, 39)  # one chunk saved
+    assert not _reorder_scans((113, 111, 215, 75), 32, 39)  # longer final wave
+    assert not _reorder_scans((1, 0, 5, 24), 32, 39)
 
 
 @pytest.mark.gpu

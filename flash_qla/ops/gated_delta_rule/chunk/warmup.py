@@ -437,6 +437,7 @@ def warmup(
         use_qk_l2norm_in_kernel: also warm the l2norm ``torch.compile`` helpers.
     """
     from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
+    from flash_qla.utils import is_ppu
 
     assert dtype in (torch.bfloat16, torch.float16), (
         "FlashQLA only supports bfloat16 and float16."
@@ -468,6 +469,10 @@ def warmup(
     cfg.S_list = [base, base + CHUNK_SIZE // 2]
 
     _warm_non_cp(cfg)
+    if training and (is_varlen or enable_intra) and is_ppu():
+        from .ppu.utils import warmup_scan_order
+
+        warmup_scan_order(cfg)
     if enable_intra or enable_inter:
         if cfg.chunk_size != 64:
             warnings.warn(

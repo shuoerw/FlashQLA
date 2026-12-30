@@ -128,12 +128,21 @@ def _fallback_prepare_chunk_indices(
     return copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype)
 
 
-def _needs_ppu_chunk_counts(cu_seqlens: torch.Tensor) -> bool:
+@functools.lru_cache(maxsize=16)
+def _is_ppu_device(device: torch.device) -> bool:
     from . import is_ppu
 
-    # The PPU selector needs ordered lengths only for H > P/4 and H * n <= P.
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return is_ppu()
+
+
+def _needs_ppu_chunk_counts(cu_seqlens: torch.Tensor) -> bool:
+    # The PPU forward selector needs ordered lengths only for H > P/4 and H * n <= P.
     # A single sequence already has its length in total_chunks.
-    return 2 <= cu_seqlens.numel() - 1 <= 3 and is_ppu()
+    # Backward scheduling also uses the counts for packs of up to 32 sequences.
+    return 2 <= cu_seqlens.numel() - 1 <= 32 and _is_ppu_device(cu_seqlens.device)
 
 
 @tensor_cache
@@ -147,6 +156,7 @@ def _fallback_prepare_chunk_offsets(
     chunk_offsets[1:] = torch.cumsum(num_chunks_per_seq, dim=0)
     if _needs_ppu_chunk_counts(cu_seqlens):
         # Reuse the total's host transfer for the ordered PPU forward workload.
+        # Backward scans can use the same counts without another transfer.
         counts = tuple(copy_to_host(num_chunks_per_seq).tolist())
         return chunk_offsets, sum(counts), counts
     return chunk_offsets, copy_to_host(chunk_offsets[-1]).item(), ()
