@@ -50,6 +50,18 @@ CONFIGS = [
         id="vl-scan-order",
         marks=pytest.mark.m890p,
     ),
+    pytest.param(
+        1,
+        5760,
+        16,
+        32,
+        True,
+        [0, 2299, 3889, 5348, 5727],
+        True,
+        False,
+        id="vl-interleaved-heads",
+        marks=pytest.mark.m890p,
+    ),
     pytest.param(1, 256, 4, 4, True, [0, 73, 115, 209], True, False, id="vl-padded"),
     pytest.param(1, 128, 4, 4, True, [0, 64, 64, 128], True, False, id="vl-empty-doc"),
     # T=1000 leaves a 40-row tail tile across block_DV 64/64/128
@@ -499,7 +511,7 @@ def test_bwd_deterministic(
 @pytest.mark.m890p
 def test_packed_scan_order():
     from flash_qla.ops.gated_delta_rule.chunk.ppu.utils import (
-        _reorder_scans,
+        _scan_order,
         scan_offsets,
     )
 
@@ -507,11 +519,30 @@ def test_packed_scan_order():
     offsets = torch.tensor([0, 1, 3, 7, 16, 28, 64], dtype=torch.int32, device=DEVICE)
     scans, reordered = scan_offsets(offsets, counts, 32)
     assert reordered
-    assert scans.tolist() == [0, 1, 3, 7, 16, 28, 64, 5, 4, 3, 2, 1, 0]
-    assert not _reorder_scans((1, 2, 5, 512), 32, 39)  # small relative gain
-    assert not _reorder_scans((1, 2, 3, 4), 32, 39)  # one chunk saved
-    assert not _reorder_scans((113, 111, 215, 75), 32, 39)  # longer final wave
-    assert not _reorder_scans((1, 0, 5, 24), 32, 39)
+    assert torch.equal(scans[: len(offsets)], offsets)
+    assert scans[len(offsets) :].tolist() == [
+        seq * 32 + h for seq in reversed(range(len(counts))) for h in range(32)
+    ]
+    assert not _scan_order((1, 2, 5, 512), 32, 39)  # small relative gain
+    assert not _scan_order((1, 2, 3, 4), 32, 39)  # one chunk saved
+    assert not _scan_order((113, 111, 215, 75), 32, 39)  # longer final wave
+    assert not _scan_order((1, 0, 5, 24), 32, 39)
+
+
+@pytest.mark.m890p
+@pytest.mark.parametrize("counts, heads", [((36, 25, 23, 6), 32), ((41, 37, 19), 48)])
+def test_packed_head_interleaving(counts, heads):
+    from flash_qla.ops.gated_delta_rule.chunk.cp.autocp.utils import schedule_depth
+    from flash_qla.ops.gated_delta_rule.chunk.ppu.utils import _scan_order
+
+    # Both packs are already longest first. A shorter schedule requires
+    # interleaving heads without dropping or duplicating any state scan.
+    slots = 39
+    order = _scan_order(counts, heads, slots)
+    assert sorted(order) == list(range(len(counts) * heads))
+    original = schedule_depth(((n, 1) for n in counts), heads, slots)
+    planned = schedule_depth(((counts[i // heads], 1) for i in order), 1, slots)
+    assert planned < original
 
 
 @pytest.mark.gpu

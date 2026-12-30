@@ -45,7 +45,7 @@ def tilelang_prepare_h(
     assert qkva_dtype in (torch.float16, torch.bfloat16), "intrinsic path requires fp16/bf16"
 
     batch_size = T.dynamic("batch_size")
-    num_offsets = 2 * batch_size + 1 if reorder else batch_size + 1
+    num_offsets = (H + 1) * batch_size + 1 if reorder else batch_size + 1
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     block_S = chunk_size
@@ -164,12 +164,11 @@ def tilelang_prepare_h(
         mt: T.Tensor(m_shape, dtype=ht_dtype),
     ):
         with T.Kernel(batch_size * H, threads=512) as (bbh,):
-            rank, bh = bbh // H, bbh % H
-            bb = (
-                T.cast(chunk_offsets[batch_size + 1 + rank], "int32")
-                if reorder
-                else rank
-            )
+            if reorder:
+                work = T.cast(chunk_offsets[batch_size + 1 + bbh], "int32")
+                bb, bh = work // H, work % H
+            else:
+                bb, bh = bbh // H, bbh % H
             bhg = bh // (H // Hg)
 
             batch_idx = T.alloc_var("int32")
